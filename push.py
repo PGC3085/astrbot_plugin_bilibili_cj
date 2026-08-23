@@ -299,6 +299,55 @@ def format_duration(seconds: Any) -> str:
     return "".join(parts)
 
 
+#: 飞书(Lark)平台会话前缀:适配器平台 id 形如 ``lark`` / ``lark-xxx``。
+_LARK_PLATFORM_PREFIX: str = "lark"
+
+
+def _is_lark_session(session: str) -> bool:
+    """判断会话是否属于飞书平台(platform 段以 ``lark`` 开头)。"""
+    return session.split(":", 1)[0].startswith(_LARK_PLATFORM_PREFIX)
+
+
+def _split_lark_chain(chain: Any) -> tuple[Any, Any | None]:
+    """把消息链拆成 ``(纯文本链, 首图链)``;无图片时返回 ``(chain, None)``。
+
+    飞书对「文字+图片」混合 post 消息存在兼容问题(线上曾出现文字被吞、
+    只剩图片);拆分后文字与图片**分两条消息**发送,且仅保留**第一张**图片,
+    其余图片丢弃(多图动态在飞书只显示首图)。非 MessageChain(离线纯文本)
+    或无图片的链原样返回,不拆分。
+    """
+    chain_list = getattr(chain, "chain", None)
+    if not isinstance(chain_list, list) or Comp is None or MessageChain is None:
+        return chain, None
+    texts: list[str] = []
+    first_image: Any | None = None
+    for comp in chain_list:
+        if isinstance(comp, Comp.Plain):
+            texts.append(str(comp.text))
+        elif isinstance(comp, Comp.Image) and first_image is None:
+            first_image = comp
+    if first_image is None:
+        return chain, None
+    text_chain = MessageChain().message("".join(texts))
+    image_chain = MessageChain()
+    image_chain.chain.append(first_image)
+    return text_chain, image_chain
+
+
+async def _send_lark_split(context: Any, session: str, chain: Any) -> bool:
+    """飞书会话的拆分发送:先推纯文本,再把首图作为第二条消息推送。
+
+    两条都成功才算成功(任一失败返回 False,由调用方走重试;重试会重复
+    文本消息,属可接受的轻微重复)。
+    """
+    text_chain, image_chain = _split_lark_chain(chain)
+    ok_text = bool(await context.send_message(session, text_chain))
+    if image_chain is None:
+        return ok_text
+    ok_image = bool(await context.send_message(session, image_chain))
+    return ok_text and ok_image
+
+
 async def send(
     subscription: Subscription,
     chain: Any,
@@ -322,7 +371,11 @@ async def send(
     Args:
         subscription: The subscription whose ``push_session_ids`` to target.
         chain: Anything returned by :func:`build_chain` (``MessageChain`` or
-            ``str``) — passed verbatim to ``context.send_message``.
+            ``str``) — passed verbatim to ``context.send_message``. Lark
+            sessions are handled specially: the chain is split so the text is
+            sent first and only the **first image** follows as a second,
+            image-only message (see :func:`_send_lark_split`) — this avoids
+            the Lark post-message bug that drops the text and leaves images.
         context: The AstrBot ``Context`` (or a fake exposing
             ``async send_message(session, chain) -> bool``).
         status: Runtime status dict keyed by ``sub_id``, holding mutable
@@ -345,7 +398,16 @@ async def send(
             continue
         send_error: Exception | None = None
         try:
-            ok = bool(await context.send_message(session, chain))
+            if (
+                _is_lark_session(session)
+                and MessageChain is not None
+                and Comp is not None
+            ):
+                # 飞书:文字与图片拆成两条消息(先文本、后首图),规避飞书
+                # 「文字+图片」混合 post 消息吞文字的问题。
+                ok = await _send_lark_split(context, session, chain)
+            else:
+                ok = bool(await context.send_message(session, chain))
         except Exception as exc:  # noqa: BLE001 - 单会话失败不中断其余会话
             ok = False
             send_error = exc

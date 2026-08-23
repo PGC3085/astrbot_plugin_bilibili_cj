@@ -260,6 +260,130 @@ def test_image_headers_bilibili_referer() -> None:
     assert "User-Agent" in push_mod._image_headers("https://example.com/c.jpg")
 
 
+# --------------------------------------------------------------------------
+# 飞书(Lark)拆分发送:文字与图片分两条消息,仅保留首图
+# --------------------------------------------------------------------------
+
+
+def test_is_lark_session() -> None:
+    """platform 段以 ``lark`` 开头判定为飞书会话。"""
+
+    import push as push_mod
+
+    assert push_mod._is_lark_session("lark-安心院:GroupMessage:oc_1") is True
+    assert push_mod._is_lark_session("lark:GroupMessage:1") is True
+    assert push_mod._is_lark_session("aiocqhttp:GroupMessage:123") is False
+    assert push_mod._is_lark_session("telegram:GroupMessage:1") is False
+
+
+def test_split_lark_chain_text_and_first_image_only(monkeypatch) -> None:
+    """拆分为 (纯文本链, 首图链):其余图片丢弃;无图片/纯文本原样返回。"""
+
+    import push as push_mod
+
+    class _Plain:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class _Image:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+    class _Comp:
+        Plain = _Plain
+        Image = _Image
+
+    class _Chain:
+        def __init__(self) -> None:
+            self.chain: list = []
+
+        def message(self, text: str) -> "_Chain":
+            self.chain.append(_Plain(text))
+            return self
+
+    monkeypatch.setattr(push_mod, "MessageChain", _Chain)
+    monkeypatch.setattr(push_mod, "Comp", _Comp)
+
+    chain = _Chain()
+    chain.chain = [_Plain("文字"), _Image("https://x/1.jpg"), _Image("https://x/2.jpg")]
+    text_chain, image_chain = push_mod._split_lark_chain(chain)
+    assert [c.text for c in text_chain.chain] == ["文字"]
+    assert [c.url for c in image_chain.chain] == ["https://x/1.jpg"]  # 仅首图
+
+    no_image = _Chain()
+    no_image.chain = [_Plain("纯文本")]
+    assert push_mod._split_lark_chain(no_image) == (no_image, None)
+
+    assert push_mod._split_lark_chain("离线文本") == ("离线文本", None)
+
+
+def test_send_lark_splits_two_messages() -> None:
+    """飞书会话拆两条消息(先文本、后首图);其他平台保持单条原链。"""
+
+    async def scenario() -> None:
+        import push as push_mod
+
+        class _Plain:
+            def __init__(self, text: str) -> None:
+                self.text = text
+
+        class _Image:
+            def __init__(self, url: str) -> None:
+                self.url = url
+
+        class _Comp:
+            Plain = _Plain
+            Image = _Image
+
+        class _Chain:
+            def __init__(self) -> None:
+                self.chain: list = []
+
+            def message(self, text: str) -> "_Chain":
+                self.chain.append(_Plain(text))
+                return self
+
+        orig_mc, orig_comp = push_mod.MessageChain, push_mod.Comp
+        push_mod.MessageChain, push_mod.Comp = _Chain, _Comp
+        try:
+            sent: list[tuple[str, Any]] = []
+
+            class _Ctx:
+                async def send_message(self, session: str, chain: Any) -> bool:
+                    sent.append((session, chain))
+                    return True
+
+            chain = _Chain()
+            chain.chain = [
+                _Plain("文字"),
+                _Image("https://x/1.jpg"),
+                _Image("https://x/2.jpg"),
+            ]
+            sub = Subscription(
+                id="s",
+                type="dynamic",
+                name="n",
+                uid=1,
+                push_session_ids=[
+                    "lark-安心院:GroupMessage:oc_1",
+                    "aiocqhttp:GroupMessage:1",
+                ],
+            )
+            results = await push_mod.send(sub, chain, _Ctx(), {})
+            assert results["lark-安心院:GroupMessage:oc_1"] is True
+            assert results["aiocqhttp:GroupMessage:1"] is True
+            lark_sends = [c for s, c in sent if s.startswith("lark")]
+            other_sends = [c for s, c in sent if not s.startswith("lark")]
+            assert len(lark_sends) == 2  # 文本 + 首图,两条独立消息
+            assert [x.text for x in lark_sends[0].chain] == ["文字"]
+            assert [x.url for x in lark_sends[1].chain] == ["https://x/1.jpg"]
+            assert len(other_sends) == 1  # 其他平台保持原链单条
+        finally:
+            push_mod.MessageChain, push_mod.Comp = orig_mc, orig_comp
+
+    asyncio.run(scenario())
+
+
 def test_send_logs_per_session_results() -> None:
     """``push.send`` 逐会话记录推送结果日志（成功 info / 失败 warning）。"""
 
