@@ -648,7 +648,9 @@ class WebUIServer:
         event_type = data.get("event_type")
         if not isinstance(event_type, str) or not event_type:
             event_type = "dynamic"
-        chain = self._build_chain(event_type, self._test_payload(event_type, message))
+        chain = await self._await_maybe(
+            self._build_chain(event_type, self._test_payload(event_type, message))
+        )
         results: dict[str, bool] = {}
         for session in sessions:
             try:

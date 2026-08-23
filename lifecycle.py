@@ -412,7 +412,7 @@ class PluginLifecycle:
         if not session:
             self._logger.warning("登录状态告警（未配置通知会话）: %s", text)
             return False
-        chain = push.build_chain("alert", {"content": text})
+        chain = await push.build_chain("alert", {"content": text})
         try:
             ok = bool(await self.context.send_message(session, chain))
         except asyncio.CancelledError:

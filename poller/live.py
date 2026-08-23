@@ -367,7 +367,7 @@ class LivePoller:
         )
 
     async def _push(self, event_type: str, payload: dict[str, Any]) -> bool:
-        chain = self.build_chain(event_type, payload)
+        chain = await self.build_chain(event_type, payload)
         results = await self.send(self.subscription, chain, self.context, self.status)
         return any(results.values())
 

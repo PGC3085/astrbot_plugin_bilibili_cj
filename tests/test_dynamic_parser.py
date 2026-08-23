@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from config import Subscription
@@ -180,13 +182,6 @@ def test_build_chain_appends_all_images_when_astrbot_available(
         def __init__(self, url: str) -> None:
             self.url = url
 
-        @classmethod
-        def fromURL(cls, url: str) -> "_FakeImage":
-            return cls(url)
-
-    class _FakeComp:
-        Image = _FakeImage
-
     class _FakeChain:
         def __init__(self) -> None:
             self.chain: list = []
@@ -197,28 +192,35 @@ def test_build_chain_appends_all_images_when_astrbot_available(
 
     import push
 
+    async def _fake_image_from_url(url: str) -> _FakeImage:
+        return _FakeImage(url)
+
     monkeypatch.setattr(push, "_ASTRBOT_AVAILABLE", True)
     monkeypatch.setattr(push, "MessageChain", _FakeChain)
-    monkeypatch.setattr(push, "Comp", _FakeComp)
+    monkeypatch.setattr(push, "Comp", object)  # 非 None 占位
+    monkeypatch.setattr(push, "_image_from_url", _fake_image_from_url)
 
-    chain = build_chain(
-        "dynamic",
-        {
-            "name": "UP",
-            "action": "发表了新动态：",
-            "body": "正文",
-            "event_time": "2026-08-10 12:00:00",
-            "url": "https://t.bilibili.com/123",
-            "images": ["https://x/1.jpg", "https://x/2.jpg"],
-        },
-    )
-    assert isinstance(chain, _FakeChain)
-    assert chain.chain[0] == ("text", chain.chain[0][1])
-    images = [item for item in chain.chain[1:] if isinstance(item, _FakeImage)]
-    assert [image.url for image in images] == [
-        "https://x/1.jpg",
-        "https://x/2.jpg",
-    ]
+    async def scenario() -> None:
+        chain = await build_chain(
+            "dynamic",
+            {
+                "name": "UP",
+                "action": "发表了新动态：",
+                "body": "正文",
+                "event_time": "2026-08-10 12:00:00",
+                "url": "https://t.bilibili.com/123",
+                "images": ["https://x/1.jpg", "https://x/2.jpg"],
+            },
+        )
+        assert isinstance(chain, _FakeChain)
+        assert chain.chain[0] == ("text", chain.chain[0][1])
+        images = [item for item in chain.chain[1:] if isinstance(item, _FakeImage)]
+        assert [image.url for image in images] == [
+            "https://x/1.jpg",
+            "https://x/2.jpg",
+        ]
+
+    asyncio.run(scenario())
 
 
 def test_build_chain_cover_fallback_and_bad_image_skipped(
@@ -230,15 +232,6 @@ def test_build_chain_cover_fallback_and_bad_image_skipped(
         def __init__(self, url: str) -> None:
             self.url = url
 
-        @classmethod
-        def fromURL(cls, url: str) -> "_FakeImage":
-            if url.endswith("bad.jpg"):
-                raise ValueError("bad image")
-            return cls(url)
-
-    class _FakeComp:
-        Image = _FakeImage
-
     class _FakeChain:
         def __init__(self) -> None:
             self.chain: list = []
@@ -249,22 +242,31 @@ def test_build_chain_cover_fallback_and_bad_image_skipped(
 
     import push
 
+    async def _fake_image_from_url(url: str) -> _FakeImage:
+        if url.endswith("bad.jpg"):
+            raise ValueError("bad image")
+        return _FakeImage(url)
+
     monkeypatch.setattr(push, "_ASTRBOT_AVAILABLE", True)
     monkeypatch.setattr(push, "MessageChain", _FakeChain)
-    monkeypatch.setattr(push, "Comp", _FakeComp)
+    monkeypatch.setattr(push, "Comp", object)  # 非 None 占位
+    monkeypatch.setattr(push, "_image_from_url", _fake_image_from_url)
 
-    chain = build_chain(
-        "dynamic",
-        {
-            "name": "UP",
-            "action": "发布了新动态：",
-            "body": "正文",
-            "event_time": "",
-            "url": "https://t.bilibili.com/1",
-            "images": ["https://x/bad.jpg", "https://x/good.jpg"],
-        },
-    )
-    images = [item for item in chain.chain[1:] if isinstance(item, _FakeImage)]
-    assert [image.url for image in images] == ["https://x/good.jpg"]
-    # 文本组件仍在链首，bad 图不会阻断后续 good 图与整条消息。
-    assert isinstance(chain.chain[0], tuple)
+    async def scenario() -> None:
+        chain = await build_chain(
+            "dynamic",
+            {
+                "name": "UP",
+                "action": "发布了新动态：",
+                "body": "正文",
+                "event_time": "",
+                "url": "https://t.bilibili.com/1",
+                "images": ["https://x/bad.jpg", "https://x/good.jpg"],
+            },
+        )
+        images = [item for item in chain.chain[1:] if isinstance(item, _FakeImage)]
+        assert [image.url for image in images] == ["https://x/good.jpg"]
+        # 文本组件仍在链首，bad 图不会阻断后续 good 图与整条消息。
+        assert isinstance(chain.chain[0], tuple)
+
+    asyncio.run(scenario())

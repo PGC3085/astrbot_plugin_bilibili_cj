@@ -172,14 +172,6 @@ def test_build_chain_empty_images_falls_back_to_cover(monkeypatch) -> None:
 
     captured: list[str] = []
 
-    class _FakeImage:
-        @staticmethod
-        def fromURL(url: str) -> str:
-            return f"IMG:{url}"
-
-    class _FakeComp:
-        Image = _FakeImage
-
     class _FakeChain:
         def __init__(self) -> None:
             self.chain = captured
@@ -188,22 +180,30 @@ def test_build_chain_empty_images_falls_back_to_cover(monkeypatch) -> None:
             captured.append(f"TEXT:{text}")
             return self
 
+    async def _fake_image_from_url(url: str) -> str:
+        return f"IMG:{url}"
+
     monkeypatch.setattr(push_mod, "_ASTRBOT_AVAILABLE", True)
     monkeypatch.setattr(push_mod, "MessageChain", _FakeChain)
-    monkeypatch.setattr(push_mod, "Comp", _FakeComp)
-    push_mod.build_chain(
-        "live_on",
-        {
-            "name": "主播",
-            "title": "标题",
-            "area_name": "分区",
-            "live_start_time": "2023-11-14 22:13:20",
-            "url": "https://live.bilibili.com/1",
-            "images": [],
-            "cover": "https://example.com/c.jpg",
-        },
-    )
-    assert "IMG:https://example.com/c.jpg" in captured
+    monkeypatch.setattr(push_mod, "Comp", object)  # 非 None 占位
+    monkeypatch.setattr(push_mod, "_image_from_url", _fake_image_from_url)
+
+    async def scenario() -> None:
+        await push_mod.build_chain(
+            "live_on",
+            {
+                "name": "主播",
+                "title": "标题",
+                "area_name": "分区",
+                "live_start_time": "2023-11-14 22:13:20",
+                "url": "https://live.bilibili.com/1",
+                "images": [],
+                "cover": "https://example.com/c.jpg",
+            },
+        )
+        assert "IMG:https://example.com/c.jpg" in captured
+
+    asyncio.run(scenario())
 
 
 def test_build_chain_cover_missing_no_image(monkeypatch) -> None:
@@ -213,14 +213,6 @@ def test_build_chain_cover_missing_no_image(monkeypatch) -> None:
 
     captured: list[str] = []
 
-    class _FakeImage:
-        @staticmethod
-        def fromURL(url: str) -> str:
-            return f"IMG:{url}"
-
-    class _FakeComp:
-        Image = _FakeImage
-
     class _FakeChain:
         def __init__(self) -> None:
             self.chain = captured
@@ -229,20 +221,43 @@ def test_build_chain_cover_missing_no_image(monkeypatch) -> None:
             captured.append(f"TEXT:{text}")
             return self
 
+    async def _fake_image_from_url(url: str) -> str:
+        return f"IMG:{url}"
+
     monkeypatch.setattr(push_mod, "_ASTRBOT_AVAILABLE", True)
     monkeypatch.setattr(push_mod, "MessageChain", _FakeChain)
-    monkeypatch.setattr(push_mod, "Comp", _FakeComp)
-    push_mod.build_chain(
-        "live_on",
-        {
-            "name": "主播",
-            "title": "标题",
-            "area_name": "分区",
-            "live_start_time": "2023-11-14 22:13:20",
-            "url": "https://live.bilibili.com/1",
-        },
-    )
-    assert all(not item.startswith("IMG:") for item in captured)
+    monkeypatch.setattr(push_mod, "Comp", object)  # 非 None 占位
+    monkeypatch.setattr(push_mod, "_image_from_url", _fake_image_from_url)
+
+    async def scenario() -> None:
+        await push_mod.build_chain(
+            "live_on",
+            {
+                "name": "主播",
+                "title": "标题",
+                "area_name": "分区",
+                "live_start_time": "2023-11-14 22:13:20",
+                "url": "https://live.bilibili.com/1",
+            },
+        )
+        assert all(not item.startswith("IMG:") for item in captured)
+
+    asyncio.run(scenario())
+
+
+def test_image_headers_bilibili_referer() -> None:
+    """B 站图片 CDN 附加防盗链 Referer；其余域名仅 UA。"""
+
+    import push as push_mod
+
+    for url in (
+        "https://i0.hdslb.com/bfs/archive/abc.jpg",
+        "https://i1.hdslb.com/bfs/live/abc.jpg",
+        "https://example.biliimg.com/x.jpg",
+    ):
+        assert push_mod._image_headers(url)["Referer"] == "https://www.bilibili.com/"
+    assert "Referer" not in push_mod._image_headers("https://example.com/c.jpg")
+    assert "User-Agent" in push_mod._image_headers("https://example.com/c.jpg")
 
 
 def test_send_logs_per_session_results() -> None:

@@ -8,6 +8,10 @@ Consumed by the pollers (todo 6/7/8). Two public entry points:
   ``payload["cover"]`` URL); when it is not (offline tests / T17 smoke) it
   returns a plain ``str``. Callers pass the result straight to
   ``context.send_message(session, chain)`` without caring which type it is.
+  Images are downloaded here (Bilibili referer header included) so adapters
+  that need local files — Lark uploads images from disk — receive bytes
+  (``Comp.Image.fromBytes``) instead of hotlink URLs that the Bilibili CDN
+  rejects with 403.
 - :func:`send` delivers a prebuilt chain to every ``push_session_ids`` target
   of a subscription, returning a per-session success map and recording
   ``last_push_at`` / ``last_error`` into the runtime ``status`` dict.
@@ -16,8 +20,8 @@ Offline strategy: the ``astrbot.api`` imports are guarded so this module stays
 importable without AstrBot (``ModuleNotFoundError``/``ImportError`` are caught
 and the API symbols become ``None``). :func:`build_chain` then degrades to
 plain text. Cover-image construction is additionally wrapped so a failing
-``Comp.Image.fromURL`` (bad URL / network) degrades to text-only and never
-aborts a push.
+download / ``Comp.Image.fromBytes`` (bad URL / network) degrades to text-only
+and never aborts a push.
 """
 
 from __future__ import annotations
@@ -136,21 +140,66 @@ def text_for(event_type: str, payload: dict) -> str:
     return truncated
 
 
-def build_chain(event_type: str, payload: dict) -> Any:
+def _image_headers(url: str) -> dict[str, str]:
+    """构造图片下载请求头:统一 UA + B 站防盗链 Referer。
+
+    B 站图片 CDN(i0.hdslb.com 等)无 ``Referer: https://www.bilibili.com/``
+    时通常返回 403;飞书适配器上传图片需要本地文件,下载失败会让封面**静默
+    丢失**(仅文字到达)。这里按域名附加 Referer 从源头解决。
+    """
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        )
+    }
+    if "hdslb.com" in url or "biliimg.com" in url:
+        headers["Referer"] = "https://www.bilibili.com/"
+    return headers
+
+
+async def _image_from_url(url: str) -> Any:
+    """下载远程图片并构造 ``Comp.Image`` 字节组件;失败抛异常(调用方降级)。
+
+    飞书(以及多数)适配器上传图片需要本地文件:改用 ``fromBytes``(base64://)
+    后,各平台的 MediaResolver 原生解码,不再依赖「无 Referer 的 URL 直下」,
+    根治 B 站防盗链导致的封面丢失。非 http(s) 地址保持原样交给 ``fromURL``。
+    """
+    if not url.startswith(("http://", "https://")):
+        return Comp.Image.fromURL(url)
+    try:
+        import aiohttp  # 惰性导入:离线自检环境无 aiohttp 也不影响文本推送
+    except ImportError as exc:
+        raise RuntimeError("aiohttp 未安装，无法下载推送图片") from exc
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(url, headers=_image_headers(url)) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"图片下载失败（HTTP {resp.status}）: {url}")
+            data = await resp.read()
+    if not data:
+        raise RuntimeError(f"图片下载为空: {url}")
+    return Comp.Image.fromBytes(data)
+
+
+async def build_chain(event_type: str, payload: dict) -> Any:
     """Build the push content for an event type and its payload.
 
     Returns a ``MessageChain`` when the AstrBot API is importable, otherwise a
     plain ``str`` with the same text (offline tests / T17 smoke rely on this).
-    A ``MessageChain`` carries the text plus an optional ``cover`` image;
-    cover-image construction is wrapped in ``try/except`` so any failure
-    degrades to text-only and logs a warning instead of aborting the push.
+    A ``MessageChain`` carries the text plus the optional cover image(s);
+    image construction is wrapped in ``try/except`` so any failure (download
+    blocked, bad URL, network) degrades to text-only and logs a warning
+    instead of aborting the push.
 
     Args:
         event_type: Event type, forwarded to :func:`text_for`.
         payload: Event payload, as documented in :func:`text_for`. ``images``
             is an optional list of image URLs appended to the message chain;
             ``cover`` (single URL) is accepted as the fallback for callers
-            that predate multi-image dynamic pushes.
+            that predate multi-image dynamic pushes. Images are downloaded
+            here (with the Bilibili referer header) so platform adapters that
+            require local files (Lark) receive bytes instead of hotlink URLs.
 
     Returns:
         ``MessageChain`` when available, else ``str``. Callers pass this
@@ -172,11 +221,11 @@ def build_chain(event_type: str, payload: dict) -> Any:
             # 图片固定追加在消息链**尾部**（文字在前）：部分平台（如飞书）对
             # 「文字+图片」混合消息链存在顺序兼容问题，尾部顺序可最大限度
             # 保证文字与图片同时送达；仍不兼容时可经 poll.push_*_cover 关闭。
-            image = Comp.Image.fromURL(str(raw_url))
+            image = await _image_from_url(str(raw_url))
             chain.chain.append(image)
         except Exception as exc:  # noqa: BLE001 - 图片失败必须降级而非中断推送
             util.get_logger(__name__).warning(
-                "图片加载失败（event=%s, url=%s），跳过该图片: %s",
+                "图片下载/构造失败（event=%s, url=%s），跳过该图片: %s",
                 event_type,
                 raw_url,
                 exc,

@@ -214,7 +214,9 @@ class DynamicPoller:
         newly = await self.db.insert_dynamic_if_new(sub.id, dyn_id, type_)
         if not newly and retries == 0:
             return  # 已见且无进行中的重试
-        chain = self.build_chain("dynamic", self._payload(sub, item, dyn_id, type_))
+        chain = await self.build_chain(
+            "dynamic", self._payload(sub, item, dyn_id, type_)
+        )
         results = await self.send(sub, chain, self.context, self.status)
         if any(results.values()):
             if retries:

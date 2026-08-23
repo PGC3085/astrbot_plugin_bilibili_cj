@@ -230,7 +230,9 @@ class CollectionPoller:
         newly = await self.db.insert_video_if_new(sub.id, bvid, sub.uid, sub.list_id)
         if not newly and retries == 0:
             return  # 已见且无进行中的重试
-        chain = self.build_chain("collection", self._payload(sub, list_name, item))
+        chain = await self.build_chain(
+            "collection", self._payload(sub, list_name, item)
+        )
         results = await self.send(sub, chain, self.context, self.status)
         if any(results.values()):
             if retries:

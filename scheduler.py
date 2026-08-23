@@ -612,7 +612,7 @@ class Scheduler:
         }
         if sub.uid is not None:
             payload["url"] = f"https://space.bilibili.com/{sub.uid}"
-        chain = self.build_chain("dynamic", payload)
+        chain = await self.build_chain("dynamic", payload)
         await self.send(sub, chain, self.context, self.status)
 
     # ------------------------------------------------------------------
