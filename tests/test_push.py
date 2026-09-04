@@ -245,6 +245,54 @@ def test_build_chain_cover_missing_no_image(monkeypatch) -> None:
     asyncio.run(scenario())
 
 
+def test_build_chain_multi_images_keeps_first_and_url(monkeypatch) -> None:
+    """多图载荷只构造首图（防消息长度爆炸），且文本恒携带完整网页链接。"""
+
+    import push as push_mod
+
+    captured: list[str] = []
+
+    class _FakeChain:
+        def __init__(self) -> None:
+            self.chain = captured
+
+        def message(self, text: str) -> "_FakeChain":
+            captured.append(f"TEXT:{text}")
+            return self
+
+    async def _fake_image_from_url(url: str) -> str:
+        return f"IMG:{url}"
+
+    monkeypatch.setattr(push_mod, "_ASTRBOT_AVAILABLE", True)
+    monkeypatch.setattr(push_mod, "MessageChain", _FakeChain)
+    monkeypatch.setattr(push_mod, "Comp", object)  # 非 None 占位
+    monkeypatch.setattr(push_mod, "_image_from_url", _fake_image_from_url)
+
+    async def scenario() -> None:
+        await push_mod.build_chain(
+            "dynamic",
+            {
+                "name": "UP",
+                "action": "发布了新动态：",
+                "body": "正文",
+                "event_time": "2026-08-25 12:00:00",
+                "url": "https://t.bilibili.com/9",
+                "images": [
+                    "https://x/1.jpg",
+                    "https://x/2.jpg",
+                    "https://x/3.jpg",
+                ],
+            },
+        )
+        imgs = [item for item in captured if item.startswith("IMG:")]
+        assert imgs == ["IMG:https://x/1.jpg"]  # 仅首图，其余丢弃
+        texts = [item for item in captured if item.startswith("TEXT:")]
+        assert len(texts) == 1
+        assert texts[0].endswith("链接：https://t.bilibili.com/9")  # 链接完整
+
+    asyncio.run(scenario())
+
+
 def test_image_headers_bilibili_referer() -> None:
     """B 站图片 CDN 附加防盗链 Referer；其余域名仅 UA。"""
 

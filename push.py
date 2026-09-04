@@ -4,8 +4,9 @@ Consumed by the pollers (todo 6/7/8). Two public entry points:
 
 - :func:`build_chain` turns an event payload into the push content. When the
   AstrBot runtime is available it returns a ``MessageChain`` (text followed by
-  zero or more images from ``payload["images"]``, falling back to the single
-  ``payload["cover"]`` URL); when it is not (offline tests / T17 smoke) it
+  at most **one** image: the first of ``payload["images"]``, falling back to
+  the single ``payload["cover"]`` URL; extra images are intentionally dropped
+  to keep the push short); when it is not (offline tests / T17 smoke) it
   returns a plain ``str``. Callers pass the result straight to
   ``context.send_message(session, chain)`` without caring which type it is.
   Images are downloaded here (Bilibili referer header included) so adapters
@@ -195,11 +196,16 @@ async def build_chain(event_type: str, payload: dict) -> Any:
     Args:
         event_type: Event type, forwarded to :func:`text_for`.
         payload: Event payload, as documented in :func:`text_for`. ``images``
-            is an optional list of image URLs appended to the message chain;
-            ``cover`` (single URL) is accepted as the fallback for callers
-            that predate multi-image dynamic pushes. Images are downloaded
-            here (with the Bilibili referer header) so platform adapters that
-            require local files (Lark) receive bytes instead of hotlink URLs.
+            is an optional list of image URLs but **only the first** is ever
+            attached to the message chain — extra images are dropped to avoid
+            message-length explosion (multi-image dynamics push the first
+            image only); ``cover`` (single URL) is accepted as the fallback
+            for callers that predate multi-image dynamic pushes. Images are
+            downloaded here (with the Bilibili referer header) so platform
+            adapters that require local files (Lark) receive bytes instead of
+            hotlink URLs. The rendered text always carries the full ``url``
+            as the trailing ``链接：`` line (re-appended after truncation),
+            so the push keeps the webpage link regardless of image outcome.
 
     Returns:
         ``MessageChain`` when available, else ``str``. Callers pass this
@@ -214,6 +220,10 @@ async def build_chain(event_type: str, payload: dict) -> Any:
         # 空列表/缺省统一回退单封面：images 为空时不应丢弃 cover。
         cover = payload.get("cover")
         image_urls = (str(cover),) if cover else ()
+    elif len(image_urls) > 1:
+        # 消息构造只保留首图：多图动态其余图片丢弃，防止消息长度爆炸
+        # （文字完整性不受影响，链接行恒在文本末尾）。
+        image_urls = image_urls[:1]
     for raw_url in image_urls:
         if not raw_url:
             continue

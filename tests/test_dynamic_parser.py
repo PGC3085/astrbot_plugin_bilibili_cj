@@ -173,10 +173,10 @@ def test_content_dataclass_keeps_action_suffix_colon() -> None:
     assert content.action.endswith("：")
 
 
-def test_build_chain_appends_all_images_when_astrbot_available(
+def test_build_chain_keeps_first_image_and_url_when_astrbot_available(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AstrBot 运行时：文本在前，payload.images 全部按顺序追加到消息链。"""
+    """AstrBot 运行时：多图只保留首图防长度爆炸；文本恒携带完整链接。"""
 
     class _FakeImage:
         def __init__(self, url: str) -> None:
@@ -214,19 +214,18 @@ def test_build_chain_appends_all_images_when_astrbot_available(
         )
         assert isinstance(chain, _FakeChain)
         assert chain.chain[0] == ("text", chain.chain[0][1])
+        # 文本组件末尾恒带完整网页链接（不受首图限制/截断影响）。
+        assert chain.chain[0][1].endswith("链接：https://t.bilibili.com/123")
         images = [item for item in chain.chain[1:] if isinstance(item, _FakeImage)]
-        assert [image.url for image in images] == [
-            "https://x/1.jpg",
-            "https://x/2.jpg",
-        ]
+        assert [image.url for image in images] == ["https://x/1.jpg"]  # 仅首图
 
     asyncio.run(scenario())
 
 
-def test_build_chain_cover_fallback_and_bad_image_skipped(
+def test_build_chain_cover_fallback_and_bad_first_image_degrades(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """旧调用方只有 cover 时仍可附图；单张失败只跳过该图，不中断文本推送。"""
+    """旧调用方只有 cover 时仍可附图；首图下载失败降级纯文本，链接仍在。"""
 
     class _FakeImage:
         def __init__(self, url: str) -> None:
@@ -261,12 +260,13 @@ def test_build_chain_cover_fallback_and_bad_image_skipped(
                 "body": "正文",
                 "event_time": "",
                 "url": "https://t.bilibili.com/1",
-                "images": ["https://x/bad.jpg", "https://x/good.jpg"],
+                "images": ["https://x/bad.jpg"],
             },
         )
+        # 唯一（首）图失败 → 降级纯文本链，不中断推送；文本仍携带链接。
         images = [item for item in chain.chain[1:] if isinstance(item, _FakeImage)]
-        assert [image.url for image in images] == ["https://x/good.jpg"]
-        # 文本组件仍在链首，bad 图不会阻断后续 good 图与整条消息。
+        assert images == []
         assert isinstance(chain.chain[0], tuple)
+        assert chain.chain[0][1].endswith("链接：https://t.bilibili.com/1")
 
     asyncio.run(scenario())

@@ -110,11 +110,14 @@ main.py                     Star 入口 + /bili 指令(仅运行时接线)
 ### 4.3 推送链路
 
 ```
-poller 组装 payload(type 专属字段,事件时间已格式化为 UTC+8)
+poller 组装 payload(type 专属字段,事件时间已格式化为 UTC+8;多图动态的图
+  片 URL 全量进 payload,构造层只取首图)
   → push.build_chain(event_type, payload):
-      模板渲染(500 字截断后链接行回补) → MessageChain 文字在前,
-      images/cover 图片追加在链尾(飞书图文顺序兼容) → 图片失败降级纯文本
+      模板渲染(500 字截断后链接行回补,链接恒在文本末尾) → MessageChain
+      文字在前,仅首图追加在链尾(多图其余丢弃防长度爆炸;飞书防盗链带
+      Referer 下载为字节) → 图片失败降级纯文本(链接仍在)
   → push.send(subscription, chain, context, status):
+      飞书会话拆成「文字、首图」两条消息(规避混合 post 吞文字);其余平台
       逐会话 validate_session → context.send_message → 逐会话记日志
       → 任一成功:last_push_at=now、清 last_error;全失败:记 last_error
   → mark-after-send:轮询器侧任一 session 成功即视为已见;全失败按轮重试
@@ -217,3 +220,4 @@ node --check webui/app.js    # 期望:无输出
 | v1.2.3 | 下播「时长」改为可读格式(`format_duration`:`3小时2分26秒`),不再输出原始秒数 |
 | v1.2.4 | Lark 推送专项:图片改为字节下载(带 B 站防盗链 Referer)→ 飞书封面不再静默丢失 |
 | v1.2.5 | Lark 推送专项:文字与图片拆两条消息发送(仅首图),规避飞书混合 post 吞文字 |
+| v1.2.6 | 消息构造层统一只保留首图(防多图动态消息长度爆炸);文本恒携带完整网页链接(截断后链接行回补不变式有新用例守护);配套根因修复为 AstrBot 生产环境 lark_event.py `_convert_to_lark` 补丁(`ret.append(list(_stage))` 快照,修复官方至 v4.27.4 仍存在的按引用入队+原地 clear 吞文字缺陷) |
