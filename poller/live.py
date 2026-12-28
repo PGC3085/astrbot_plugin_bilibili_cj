@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
@@ -105,7 +106,7 @@ class LivePoller:
     async def poll(self) -> bool:
         """执行一轮直播轮询；返回本轮是否投递了推送。
 
-        轮询开始前取一枚令牌（per-poll 限速：每轮只取一枚，轮内请求不限速）。
+        轮询开始前取一枚令牌（per-poll 限速：每轮只取一枚，SDK 调用另有限速）。
         ``asyncio.CancelledError`` 透传；仓库/未知异常吞掉记日志并计数。
         """
         try:
@@ -144,6 +145,8 @@ class LivePoller:
             self._record_error(exc, "fetch")
             await self.db.upsert_live_state(sub.id, room_id=0)
             return False
+        if room and room["room_id"] != state.room_id:
+            state = await self.db.get_live_state(sub.id)
         pending = self._decode_pending(state.pending_push)
         if pending is not None:
             return await self._handle_pending(sub, state, pending, status, room)
@@ -215,31 +218,77 @@ class LivePoller:
             self._logger.info("直播 pending_push 已过期（kind=%s），丢弃", kind)
             await self.db.upsert_live_state(sub.id, pending_push=None)
             return await self._handle_status(sub, state, status, room)
+        if kind == "live" and status in (0, 2) and not state.consecutive_offline_count:
+            # 首次离线尚未确认，保留失败目标，恢复后继续重试。
+            return await self._handle_status(sub, state, status, room)
         if kind == "live" and status == 1:
-            ok = await self._push("live_on", self._live_payload(room))
+            if state.consecutive_offline_count:
+                if (
+                    room["live_start_time"]
+                    and state.last_live_time
+                    and room["live_start_time"] != state.last_live_time
+                ):
+                    return await self._handle_status(sub, state, status, room)
+                await self.db.upsert_live_state(
+                    sub.id, last_status=1, consecutive_offline_count=0
+                )
+            event, payload = "live_on", self._live_payload(room)
         elif kind == "offline" and status in (0, 2):
-            ok = await self._push_offline(sub, state)
+            event, payload = (
+                "live_off",
+                self._offline_payload(
+                    sub, state, timestamp or state.live_ended_at or now
+                ),
+            )
+        elif kind == "title" and status == 1 and room["title"] == state.last_title:
+            event, payload = "live_title", pending["payload"]
         else:
-            # 相反转移（0/2→1 或 1→0/2）：清空陈旧 pending，走常规分支。
             await self.db.upsert_live_state(sub.id, pending_push=None)
             return await self._handle_status(sub, state, status, room)
-        tries = int(pending.get("tries", 0)) + 1
-        if ok:
-            await self.db.upsert_live_state(sub.id, pending_push=None)
-            return True
-        if tries >= _MAX_RETRY_ROUNDS:
-            await self.db.upsert_live_state(sub.id, pending_push=None)
-            self._logger.warning(
-                "直播 %s 推送连续 %d 次失败，丢弃重投: sub=%s", kind, tries, sub.name
+        return await self._attempt(sub, pending, event, payload)
+
+    async def _attempt(self, sub, pending, event, payload):
+        targets = [
+            s
+            for s in pending.get("sessions", sub.push_session_ids)
+            if s in sub.push_session_ids
+        ]
+        results = {}
+        if targets:
+            chain = await self.build_chain(event, dict(payload, _targets=targets))
+            results = await self.send(
+                replace(sub, push_session_ids=targets), chain, self.context, self.status
             )
-            return False
+        remaining = [s for s in targets if not results.get(s)]
+        pending["tries"] += 1
+        if remaining and pending["tries"] >= _MAX_RETRY_ROUNDS:
+            self._logger.warning(
+                "直播 %s 推送连续 %d 次失败，丢弃重投: sub=%s",
+                pending["kind"],
+                pending["tries"],
+                sub.name,
+            )
+            remaining = []
+        if remaining:
+            pending["sessions"] = remaining
         await self.db.upsert_live_state(
-            sub.id,
-            pending_push=json.dumps(
-                {"kind": kind, "tries": tries, "timestamp": timestamp}
-            ),
+            sub.id, pending_push=json.dumps(pending) if remaining else None
         )
-        return False
+        return any(results.values())
+
+    async def _transition(self, sub, fields, kind, event, payload, now):
+        pending = {
+            "kind": kind,
+            "tries": 0,
+            "timestamp": now,
+            "sessions": sub.push_session_ids,
+        }
+        if kind == "title":
+            pending["payload"] = payload
+        await self.db.upsert_live_state(
+            sub.id, **fields, pending_push=json.dumps(pending)
+        )
+        return await self._attempt(sub, pending, event, payload)
 
     async def _handle_status(
         self, sub: Subscription, state: Any, status: int, room: dict[str, Any] | None
@@ -258,6 +307,14 @@ class LivePoller:
         title = room["title"]
         start = int(room["live_start_time"])
         prev_status = int(state.last_status or 0)
+        if (
+            prev_status in (0, 2)
+            and state.consecutive_offline_count
+            and not state.offline_notified
+            and not (start and state.last_live_time and start != state.last_live_time)
+        ):
+            # 一次离线后同场恢复，未发生已确认的下播。
+            prev_status = 1
         prev_title = state.last_title or ""
         now = self._now_int()
 
@@ -281,34 +338,29 @@ class LivePoller:
         if prev_status in (0, 2):
             # 0/2→1 开播：重置离线计数与 offline_notified（与推送成败无关）。
             fields["offline_notified"] = 0
-            await self.db.upsert_live_state(sub.id, **fields)
-            ok = await self._push("live_on", self._live_payload(room))
-            if not ok:
-                await self.db.upsert_live_state(
-                    sub.id,
-                    pending_push=json.dumps(
-                        {"kind": "live", "tries": 1, "timestamp": now}
-                    ),
-                )
-            return ok
-
-        # 1→1
-        await self.db.upsert_live_state(sub.id, **fields)
+            return await self._transition(
+                sub, fields, "live", "live_on", self._live_payload(room), now
+            )
         if title != prev_title and self.push_title_change:
-            return await self._push(
+            return await self._transition(
+                sub,
+                fields,
+                "title",
                 "live_title",
                 {
                     "name": sub.name,
                     "old_title": prev_title,
                     "new_title": title,
-                    "event_time": format_event_time(self._now_int()),
-                    "url": self._room_url(int(state.room_id or 0)),
+                    "event_time": format_event_time(now),
+                    "url": self._room_url(room["room_id"]),
                 },
+                now,
             )
+        await self.db.upsert_live_state(sub.id, **fields)
         return False
 
     async def _handle_offline(self, sub: Subscription, state: Any, status: int) -> bool:
-        """status in (0,2)：3 连漏判后推一次下播，计数不重置。"""
+        """status in (0,2)：2 连确认后推一次下播，计数不重置。"""
         now = self._now_int()
         armed = (
             int(state.last_status or 0) == 1
@@ -327,18 +379,16 @@ class LivePoller:
         if count < _OFFLINE_STRIKES or state.offline_notified:
             await self.db.upsert_live_state(sub.id, **fields)
             return False
-        # 第 3 次且未通知：推下播；首次尝试即置 offline_notified（失败也置）。
-        ok = await self._push_offline(sub, state)
         fields["offline_notified"] = 1
         fields["live_ended_at"] = now
-        if not ok:
-            fields["pending_push"] = json.dumps(
-                {"kind": "offline", "tries": 1, "timestamp": now}
-            )
-        await self.db.upsert_live_state(sub.id, **fields)
-        return ok
-
-    # -- 推送 -------------------------------------------------------------
+        return await self._transition(
+            sub,
+            fields,
+            "offline",
+            "live_off",
+            self._offline_payload(sub, state, now),
+            now,
+        )
 
     def _live_payload(self, room: dict[str, Any]) -> dict[str, Any]:
         """构造开播推送载荷（封面按 push_cover 开关携带，位于消息链尾部）。"""
@@ -353,23 +403,15 @@ class LivePoller:
             payload["cover"] = room["cover"]
         return payload
 
-    async def _push_offline(self, sub: Subscription, state: Any) -> bool:
-        now = self._now_int()
-        duration = max(0, now - int(state.last_live_time or now))
-        return await self._push(
-            "live_off",
-            {
-                "name": sub.name,
-                "duration": format_duration(duration),
-                "event_time": format_event_time(now),
-                "url": self._room_url(int(state.room_id or 0)),
-            },
-        )
-
-    async def _push(self, event_type: str, payload: dict[str, Any]) -> bool:
-        chain = await self.build_chain(event_type, payload)
-        results = await self.send(self.subscription, chain, self.context, self.status)
-        return any(results.values())
+    def _offline_payload(self, sub: Subscription, state: Any, ended: int) -> dict:
+        return {
+            "name": sub.name,
+            "duration": format_duration(
+                max(0, ended - int(state.last_live_time or ended))
+            ),
+            "event_time": format_event_time(ended),
+            "url": self._room_url(int(state.room_id or 0)),
+        }
 
     # -- 仓库 / 数据层 -----------------------------------------------------
 

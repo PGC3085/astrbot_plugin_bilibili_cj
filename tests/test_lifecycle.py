@@ -116,7 +116,10 @@ class FakeScheduler:
         new_subs: list[Any],
         new_poll_settings: dict[str, Any] | None = None,
         clear_disabled: bool = False,
+        before_restart=None,
     ) -> None:
+        if before_restart:
+            await before_restart()
         self.rebuild_calls.append((list(new_subs), new_poll_settings, clear_disabled))
 
     def clear_disabled(self) -> None:

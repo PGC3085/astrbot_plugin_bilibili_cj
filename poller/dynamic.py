@@ -1,23 +1,4 @@
-"""动态轮询器：静默 seed + 空 offset 扫描推送新动态（计划 todo 7）。
-
-- 每轮从空 offset（最新在前）拉取，翻页直到 ``has_more`` 为假或触
-  :data:`_MAX_PAGES` 页上限（防失控；触上限记告警）。
-- 首轮静默 seed：全部 ``dynamic_id`` 写入 ``known_dynamics``（不推送），
-  seed 标志持久化到 ``dynamic_state.seeded``——重启恢复，避免重启后重 seed
-  吞掉停机期新动态；即使首轮触页上限也照常置位。
-- seed 后每轮只推送新项，按 ``(sub_id, dynamic_id)`` 经
-  ``insert_dynamic_if_new`` 去重（PK 幂等吸收重复）。
-- mark-after-send：任一 session 成功即视为已见；全部失败由
-  ``retry_counts[sub_id][dynamic_id]``（main.py 持有、跨重建保留）计数重试，
-  达 :data:`_MAX_RETRY_ROUNDS` 轮上限后仍标记并告警（行保留即"仍标记"）。
-- 消息构造在 :mod:`poller.dynamic_parser` 中：DDBOT ``news.tmpl`` 同款动作
-  句式/类型专属行/转发标注行，兼容新 polymer API 与旧 API，并正确处理
-  ``itemOpusStyle`` 的 ``DYNAMIC_TYPE_DRAW`` + ``MAJOR_TYPE_OPUS`` 图文动态
-  （正文与多图不再丢失）。
-- 仓库/未知异常吞掉记日志；``asyncio.CancelledError`` 透传。
-
-``build_chain`` / ``send`` 由 main.py 注入 push 模块实现（离线测试可替换）。
-"""
+"""轮询订阅，首轮静默初始化，后续按条目去重并持久化待投递消息。"""
 
 from __future__ import annotations
 
@@ -25,6 +6,8 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
+
+from .delivery import deliver
 
 try:
     from . import dynamic_parser
@@ -44,8 +27,6 @@ except ImportError:  # pragma: no cover - 离线裸模块导入（自检脚本�
 
 #: 单轮扫描的页数上限（超出即停止翻页并告警）。
 _MAX_PAGES: int = 10
-#: 推送全失败后的最大重试轮数，达上限后仍标记为已见并告警。
-_MAX_RETRY_ROUNDS: int = 3
 #: seed 标志所在持久化表（v2 代标记：解析缺陷修复后强制重 seed，避免洪水推送）。
 _SEED_TABLE: str = "dynamic_state_v2"
 
@@ -67,7 +48,7 @@ class DynamicPoller:
             的 fake）。
         status: main.py 持有的 runtime status dict（按 sub_id，可变对象）。
         retry_counts: main.py 持有的重试计数 dict（``{sub_id: {dynamic_id: n}}``），
-            跨 poller 重建保留；``initialize()`` 清空即重启后重新计数。
+            仅供运行时查看，重试状态以数据库为准。
         logger: 显式 logger；缺省用插件统一 logger。
         acquire: 每轮轮询开始前调用的异步取牌函数（调度器注入令牌桶，
             per-poll 限速）；缺省为无操作，行为不变。
@@ -110,17 +91,24 @@ class DynamicPoller:
         self.push_cover = push_cover
         self.push_live_share = push_live_share
         self.error_count = 0
+        self._round = 0
 
     async def poll(self) -> None:
         """执行一轮动态扫描；仓库/未知异常记录错误状态后吞掉，不向上抛出。
 
-        轮询开始前取一枚令牌（per-poll 限速：每轮只取一枚，轮内分页请求不限速）。
+        轮询开始前取一枚令牌（per-poll 限速：每轮只取一枚，SDK 调用另有限速）。
         失败会写 ``status.last_error`` 并递增 ``error_count``（调度器据此退避
         与自动禁用）。``asyncio.CancelledError`` 透传（任务取消属正常 shutdown）。
         """
         try:
             await self._acquire()
-            await self._poll_once()
+            try:
+                await self._poll_once()
+            except BiliError:
+                # 已持久化的消息不依赖本轮接口成功。
+                await deliver(self)
+                raise
+            await deliver(self)
         except asyncio.CancelledError:
             raise
         except BiliError as exc:
@@ -155,87 +143,60 @@ class DynamicPoller:
         if sub.uid is None:
             self._logger.warning("动态订阅缺少 uid，跳过: %s", sub.name)
             return
-        items = await self._fetch_feed(sub.uid)
-        if not await self.db.get_seeded(_SEED_TABLE, sub.id):
-            await self._seed(sub, items)
-            return
+        seed = not await self.db.get_seeded(_SEED_TABLE, sub.id)
+        known = await self.db.known_ids(sub.id, sub.type)
+        full = seed or self._round % 10 == 0
+        items, complete = await self._fetch_feed(sub.uid, None if full else known)
+        if seed and not complete:
+            raise BiliError("动态初始化分页未完成，等待下轮重新初始化")
+        records = {}
+        visible = set()
         for item in items:
-            await self._handle_item(sub, item)
-
-    async def _fetch_feed(self, uid: int) -> list[dict[str, Any]]:
-        """从空 offset 拉取动态，翻页直到 ``has_more`` 为假或达页数上限。"""
-        collected: list[dict[str, Any]] = []
-        offset: str | int = 0
-        pages = 0
-        while True:
-            resp = await self.repo.get_dynamics(uid, offset=offset)
-            pages += 1
-            items = resp.get("items")
-            if isinstance(items, list):
-                collected.extend(items)
-            if not resp.get("has_more"):
-                break
-            if pages >= _MAX_PAGES:
-                self._logger.warning(
-                    "动态扫描已达 %d 页上限（has_more 仍为真），停止翻页: sub=%s",
-                    _MAX_PAGES,
-                    self.subscription.name,
-                )
-                break
-            offset = resp.get("offset", offset)
-        return collected
-
-    async def _seed(self, sub: Subscription, items: list[dict[str, Any]]) -> None:
-        """首轮静默 seed：全量写入 known_dynamics（不推送），持久化 seed 标志。"""
-        for item in items:
-            dyn_id = self._dynamic_id(item)
-            if dyn_id:
-                await self.db.insert_dynamic_if_new(
-                    sub.id, dyn_id, self._dynamic_type(item)
-                )
-        await self.db.set_seeded(_SEED_TABLE, sub.id, True)
-
-    async def _handle_item(self, sub: Subscription, item: dict[str, Any]) -> None:
-        """处理单条动态：去重 → 推送 → 按结果维护 mark/重试计数。
-
-        mark-after-send：``insert_dynamic_if_new`` 即持久化 mark；推送全失败时
-        保留重试计数继续重试（达上限后告警并停止，行保留即"仍标记"）；
-        任一 session 成功则清除重试计数。
-        """
-        dyn_id = self._dynamic_id(item)
-        if not dyn_id:
-            return
-        type_ = self._dynamic_type(item)
-        if type_ == 4308 and not self.push_live_share:
-            # 直播分享动态（B 站自动生成，非 UP 主动发送）：默认不推送，
-            # 也不写入去重记录（后续轮次保持可被配置重新启用时捕获）。
-            return
-        retries = self.retry_counts.get(sub.id, {}).get(dyn_id, 0)
-        newly = await self.db.insert_dynamic_if_new(sub.id, dyn_id, type_)
-        if not newly and retries == 0:
-            return  # 已见且无进行中的重试
-        chain = await self.build_chain(
-            "dynamic", self._payload(sub, item, dyn_id, type_)
+            key = self._dynamic_id(item)
+            if not key or key in visible:
+                continue
+            visible.add(key)
+            if key in known:
+                continue
+            code = self._dynamic_type(item)
+            if not seed and code == 4308 and not self.push_live_share:
+                continue
+            records[key] = (code, None if seed else self._payload(sub, item, key, code))
+        await self.db.stage_feed(
+            sub, records, seed, visible if complete and full else None
         )
-        results = await self.send(sub, chain, self.context, self.status)
-        if any(results.values()):
-            if retries:
-                self.retry_counts[sub.id].pop(dyn_id, None)
-            return
-        retries += 1
-        self.retry_counts.setdefault(sub.id, {})[dyn_id] = retries
-        if retries >= _MAX_RETRY_ROUNDS:
-            self.retry_counts[sub.id].pop(dyn_id, None)
-            self._logger.warning(
-                "动态推送连续 %d 轮失败，已标记为已见不再重试: sub=%s dynamic=%s",
-                _MAX_RETRY_ROUNDS,
-                sub.name,
-                dyn_id,
-            )
+        self._round += 1
 
-    # ------------------------------------------------------------------
-    # 条目解析与载荷构造（全部委托给 dynamic_parser，本类只关心调度语义）
-    # ------------------------------------------------------------------
+    async def _fetch_feed(
+        self, uid: int, known: set[str] | None
+    ) -> tuple[list[dict], bool]:
+        """Stop at a known page between full scans. Never loop on a stale cursor."""
+        collected = []
+        offset = 0
+        cursors = {"0", ""}
+        for _ in range(_MAX_PAGES):
+            resp = await self.repo.get_dynamics(uid, offset=offset)
+            items = resp.get("items") or []
+            collected.extend(items)
+            if not resp.get("has_more"):
+                return collected, True
+            if (
+                known is not None
+                and items
+                and all(self._dynamic_id(item) in known for item in items)
+            ):
+                return collected, False
+            offset = resp.get("offset")
+            if offset is None or str(offset) in cursors:
+                self._logger.warning(
+                    "动态分页游标未推进，停止翻页: sub=%s", self.subscription.name
+                )
+                return collected, False
+            cursors.add(str(offset))
+        self._logger.warning(
+            "动态扫描已达 %d 页上限: sub=%s", _MAX_PAGES, self.subscription.name
+        )
+        return collected, True
 
     @staticmethod
     def _dynamic_id(item: dict[str, Any]) -> str:

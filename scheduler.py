@@ -5,7 +5,7 @@
 - :class:`TokenBucket`：异步令牌桶（容量 3、速率=各启用订阅聚合轮询需求，
   不低于 ``1/global_min_interval_sec``），由 scheduler 构建并注入各 poller；
   poller 在**每轮轮询开始时**阻塞取一枚令牌——全局轮询频率上限，保证各订阅
-  实际间隔贴近配置值（不因桶速率过低而被拖慢）；SdkRepository 不持有桶。
+  实际间隔贴近配置值（不因桶速率过低而被拖慢）；SdkRepository 每次调用另从共享请求桶取牌。
   时间驱动（``now`` 可注入时钟），等待时长经 ``sleep`` 注入。
 - :class:`Scheduler`：**每个订阅一个独立轮询任务**（不再按类型串行），各订阅
   按 ``max(poll_interval_sec, global_min_interval_sec) + uniform(0, jitter)``
@@ -226,6 +226,9 @@ class Scheduler:
         self._last_push_summary: str | None = None
         self._apply_poll_settings(poll_settings)
 
+        self._requests = TokenBucket(3, 2.0, now=self._now, sleep=self._sleep)
+        if isinstance(self._repo, SdkRepository):
+            self._repo.acquire_request = self._requests.acquire
         self._bucket = self._new_bucket()
         self._tasks: list[asyncio.Task[None]] = []
         self._maintenance_task: asyncio.Task[None] | None = None
@@ -400,6 +403,7 @@ class Scheduler:
         new_subs: list[Subscription],
         new_poll_settings: dict[str, Any] | None = None,
         clear_disabled: bool = False,
+        before_restart: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """热重建：取消旧轮询任务、重建桶与 poller、按新配置重启。
 
@@ -412,11 +416,22 @@ class Scheduler:
                 await self._cancel_tasks(self._tasks)
                 self._tasks = []
                 self._started = False
+            if before_restart:
+                try:
+                    await before_restart()
+                    for key in list(self._consecutive_errors):
+                        if key not in self.status:
+                            self._consecutive_errors.pop(key)
+                except Exception:
+                    self.start()
+                    raise
             self._subscriptions = list(new_subs)
             self._apply_poll_settings(new_poll_settings)
             if clear_disabled:
                 self.clear_disabled()
             self._repo = self._repo_factory(self._credential_cfg)
+            if isinstance(self._repo, SdkRepository):
+                self._repo.acquire_request = self._requests.acquire
             self._bucket = self._new_bucket()
             self.start()
 

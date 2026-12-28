@@ -1,31 +1,13 @@
 """Push module: message templates, optional cover image, and per-session delivery.
 
-Consumed by the pollers (todo 6/7/8). Two public entry points:
-
-- :func:`build_chain` turns an event payload into the push content. When the
-  AstrBot runtime is available it returns a ``MessageChain`` (text followed by
-  zero or more images from ``payload["images"]``, falling back to the single
-  ``payload["cover"]`` URL); when it is not (offline tests / T17 smoke) it
-  returns a plain ``str``. Callers pass the result straight to
-  ``context.send_message(session, chain)`` without caring which type it is.
-  Images are downloaded here (Bilibili referer header included) so adapters
-  that need local files — Lark uploads images from disk — receive bytes
-  (``Comp.Image.fromBytes``) instead of hotlink URLs that the Bilibili CDN
-  rejects with 403.
-- :func:`send` delivers a prebuilt chain to every ``push_session_ids`` target
-  of a subscription, returning a per-session success map and recording
-  ``last_push_at`` / ``last_error`` into the runtime ``status`` dict.
-
-Offline strategy: the ``astrbot.api`` imports are guarded so this module stays
-importable without AstrBot (``ModuleNotFoundError``/``ImportError`` are caught
-and the API symbols become ``None``). :func:`build_chain` then degrades to
-plain text. Cover-image construction is additionally wrapped so a failing
-download / ``Comp.Image.fromBytes`` (bad URL / network) degrades to text-only
-and never aborts a push.
+build_chain renders text and optional images. For Lark targets it defers
+downloads until send has delivered the text. Offline callers receive a str.
 """
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from string import Formatter
 from types import SimpleNamespace
@@ -158,78 +140,71 @@ def _image_headers(url: str) -> dict[str, str]:
     return headers
 
 
-async def _image_from_url(url: str) -> Any:
-    """下载远程图片并构造 ``Comp.Image`` 字节组件;失败抛异常(调用方降级)。
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_SEND_TIMEOUT = 30
 
-    飞书(以及多数)适配器上传图片需要本地文件:改用 ``fromBytes``(base64://)
-    后,各平台的 MediaResolver 原生解码,不再依赖「无 Referer 的 URL 直下」,
-    根治 B 站防盗链导致的封面丢失。非 http(s) 地址保持原样交给 ``fromURL``。
-    """
+
+@dataclass
+class _DeferredImages:
+    text: str
+    urls: list[str]
+
+
+async def _image_from_url(url: str, session: Any) -> Any:
     if not url.startswith(("http://", "https://")):
-        return Comp.Image.fromURL(url)
-    try:
-        import aiohttp  # 惰性导入:离线自检环境无 aiohttp 也不影响文本推送
-    except ImportError as exc:
-        raise RuntimeError("aiohttp 未安装，无法下载推送图片") from exc
-    timeout = aiohttp.ClientTimeout(total=20)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(url, headers=_image_headers(url)) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"图片下载失败（HTTP {resp.status}）: {url}")
-            data = await resp.read()
+        raise ValueError("图片地址不是 HTTP(S)")
+    async with session.get(url, headers=_image_headers(url)) as resp:
+        if resp.status != 200:
+            raise ValueError(f"HTTP {resp.status}")
+        data = bytearray()
+        async for chunk in resp.content.iter_chunked(65536):
+            if len(data) + len(chunk) > _MAX_IMAGE_BYTES:
+                raise ValueError("图片超过 10 MiB")
+            data.extend(chunk)
     if not data:
-        raise RuntimeError(f"图片下载为空: {url}")
-    return Comp.Image.fromBytes(data)
+        raise ValueError("图片为空")
+    return Comp.Image.fromBytes(bytes(data))
+
+
+async def _images(urls: list[str], first_only: bool) -> list:
+    if not urls:
+        return []
+    import aiohttp
+
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=20)
+    ) as session:
+
+        async def load(url):
+            try:
+                return await _image_from_url(url, session)
+            except Exception as exc:
+                util.get_logger(__name__).warning("跳过图片 %s: %s", url, exc)
+                return None
+
+        images = []
+        width = 1 if first_only else 3
+        for i in range(0, len(urls), width):
+            batch = await asyncio.gather(*(load(url) for url in urls[i : i + width]))
+            images.extend(x for x in batch if x is not None)
+            if images and first_only:
+                break
+        return images
 
 
 async def build_chain(event_type: str, payload: dict) -> Any:
-    """Build the push content for an event type and its payload.
-
-    Returns a ``MessageChain`` when the AstrBot API is importable, otherwise a
-    plain ``str`` with the same text (offline tests / T17 smoke rely on this).
-    A ``MessageChain`` carries the text plus the optional cover image(s);
-    image construction is wrapped in ``try/except`` so any failure (download
-    blocked, bad URL, network) degrades to text-only and logs a warning
-    instead of aborting the push.
-
-    Args:
-        event_type: Event type, forwarded to :func:`text_for`.
-        payload: Event payload, as documented in :func:`text_for`. ``images``
-            is an optional list of image URLs appended to the message chain;
-            ``cover`` (single URL) is accepted as the fallback for callers
-            that predate multi-image dynamic pushes. Images are downloaded
-            here (with the Bilibili referer header) so platform adapters that
-            require local files (Lark) receive bytes instead of hotlink URLs.
-
-    Returns:
-        ``MessageChain`` when available, else ``str``. Callers pass this
-        straight to ``context.send_message(session, chain)``.
-    """
+    """Build a message or defer images for text-first Lark delivery via send."""
     text = text_for(event_type, payload)
     if not _ASTRBOT_AVAILABLE or MessageChain is None or Comp is None:
         return text
+    urls = payload.get("images")
+    if not isinstance(urls, (list, tuple)) or not urls:
+        urls = [payload.get("cover")]
+    urls = list(dict.fromkeys(str(u) for u in urls if u))
+    if urls and any(_is_lark_session(s) for s in payload.get("_targets", ())):
+        return _DeferredImages(text, urls)
     chain = MessageChain().message(text)
-    image_urls = payload.get("images")
-    if not isinstance(image_urls, (list, tuple)) or not image_urls:
-        # 空列表/缺省统一回退单封面：images 为空时不应丢弃 cover。
-        cover = payload.get("cover")
-        image_urls = (str(cover),) if cover else ()
-    for raw_url in image_urls:
-        if not raw_url:
-            continue
-        try:
-            # 图片固定追加在消息链**尾部**（文字在前）：部分平台（如飞书）对
-            # 「文字+图片」混合消息链存在顺序兼容问题，尾部顺序可最大限度
-            # 保证文字与图片同时送达；仍不兼容时可经 poll.push_*_cover 关闭。
-            image = await _image_from_url(str(raw_url))
-            chain.chain.append(image)
-        except Exception as exc:  # noqa: BLE001 - 图片失败必须降级而非中断推送
-            util.get_logger(__name__).warning(
-                "图片下载/构造失败（event=%s, url=%s），跳过该图片: %s",
-                event_type,
-                raw_url,
-                exc,
-            )
+    chain.chain.extend(await _images(urls, False))
     return chain
 
 
@@ -370,12 +345,7 @@ async def send(
 
     Args:
         subscription: The subscription whose ``push_session_ids`` to target.
-        chain: Anything returned by :func:`build_chain` (``MessageChain`` or
-            ``str``) — passed verbatim to ``context.send_message``. Lark
-            sessions are handled specially: the chain is split so the text is
-            sent first and only the **first image** follows as a second,
-            image-only message (see :func:`_send_lark_split`) — this avoids
-            the Lark post-message bug that drops the text and leaves images.
+        chain: A MessageChain, offline string, or deferred Lark message.
         context: The AstrBot ``Context`` (or a fake exposing
             ``async send_message(session, chain) -> bool``).
         status: Runtime status dict keyed by ``sub_id``, holding mutable
@@ -384,58 +354,52 @@ async def send(
     Returns:
         Mapping of ``session -> success``. Invalid sessions are ``False``.
     """
-    results: dict[str, bool] = {}
-    any_success = False
-    last_error: str | None = None
-    for session in subscription.push_session_ids:
+    targets = list(dict.fromkeys(subscription.push_session_ids))
+    limit = asyncio.Semaphore(4)
+
+    async def submit(session, body):
         try:
             validate_session(session)
-        except ValueError as exc:
-            util.get_logger(__name__).warning("跳过非法推送会话 %s: %s", session, exc)
-            results[session] = False
-            if last_error is None:
-                last_error = f"非法会话 {session}: {exc}"
-            continue
-        send_error: Exception | None = None
-        try:
-            if (
-                _is_lark_session(session)
-                and MessageChain is not None
-                and Comp is not None
-            ):
-                # 飞书:文字与图片拆成两条消息(先文本、后首图),规避飞书
-                # 「文字+图片」混合 post 消息吞文字的问题。
-                ok = await _send_lark_split(context, session, chain)
-            else:
-                ok = bool(await context.send_message(session, chain))
-        except Exception as exc:  # noqa: BLE001 - 单会话失败不中断其余会话
-            ok = False
-            send_error = exc
-        results[session] = ok
+            async with limit:
+                if _is_lark_session(session) and not isinstance(chain, _DeferredImages):
+                    send_one = _send_lark_split(context, session, body)
+                else:
+                    send_one = context.send_message(session, body)
+                return bool(await asyncio.wait_for(send_one, timeout=_SEND_TIMEOUT))
+        except Exception as exc:
+            util.get_logger(__name__).warning("会话 %s 发送异常: %s", session, exc)
+            return False
+
+    async def batch(sessions, body):
+        return dict(
+            zip(sessions, await asyncio.gather(*(submit(s, body) for s in sessions)))
+        )
+
+    if isinstance(chain, _DeferredImages):
+        lark = [s for s in targets if _is_lark_session(s)]
+        others = [s for s in targets if not _is_lark_session(s)]
+        results = await batch(lark, MessageChain().message(chain.text))
+        images = await _images(chain.urls, not others)
+        if images:
+            image_chain = MessageChain()
+            image_chain.chain.append(images[0])
+            results.update(await batch([s for s in lark if results[s]], image_chain))
+        if others:
+            mixed = MessageChain().message(chain.text)
+            mixed.chain.extend(images)
+            results.update(await batch(others, mixed))
+    else:
+        results = await batch(targets, chain)
+    logger = util.get_logger(__name__)
+    for session, ok in results.items():
         if ok:
-            util.get_logger(__name__).info(
-                "推送成功 → 会话 %s（订阅：%s）", session, subscription.name
-            )
-            any_success = True
+            logger.info("推送成功 → 会话 %s（订阅：%s）", session, subscription.name)
         else:
-            reason = (
-                f"异常: {send_error}"
-                if send_error is not None
-                else "平台未找到或目标不可达"
-            )
-            util.get_logger(__name__).warning(
-                "推送失败 → 会话 %s（订阅：%s）: %s",
-                session,
-                subscription.name,
-                reason,
-            )
-            if last_error is None:
-                last_error = f"会话 {session} 发送失败: {reason}"
-    if any_success:
-        entry = _ensure_status(status, subscription.id)
+            logger.warning("推送失败 → 会话 %s（订阅：%s）", session, subscription.name)
+    entry = _ensure_status(status, subscription.id)
+    if any(results.values()):
         entry.last_push_at = util.now_iso()
         entry.last_error = None
-    elif last_error is not None:
-        entry = _ensure_status(status, subscription.id)
-        entry.last_error = last_error
+    elif results:
+        entry.last_error = "会话发送失败: " + ", ".join(results)
     return results

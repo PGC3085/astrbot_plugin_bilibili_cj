@@ -288,8 +288,9 @@ def test_has_more_cap_warns_and_dedup_idempotent(tmp_path) -> None:
                 _page(
                     [_item(100, 8), _item(101, 4), _item(102, 4, desc="新3")],
                     has_more=1,
-                    offset="next",
+                    offset=f"next{i}",
                 )
+                for i in range(10)
             ]
             await poller.poll()  # 10 页上限：告警；仅新项被推
             assert len(context.sent) == 1
@@ -298,7 +299,7 @@ def test_has_more_cap_warns_and_dedup_idempotent(tmp_path) -> None:
             assert any("上限" in r.getMessage() for r in records)
             await poller.poll()  # 再来一轮：旧项不重复、新项已见
             assert len(context.sent) == 1
-            assert len(repo.calls) == 21
+            assert len(repo.calls) == 12  # 已知首屏提前结束
             assert await db.get_seeded("dynamic_state_v2", "sub-1")
         finally:
             await db.close()
@@ -398,7 +399,7 @@ def test_pagination_two_pages_six_items(tmp_path) -> None:
             assert urls == {f"https://t.bilibili.com/{i}" for i in range(6)}
             await poller.poll()  # 全已见 → 不重复
             assert len(context.sent) == 6
-            assert len(repo.calls) == 4
+            assert len(repo.calls) == 3  # 已知首屏提前结束
         finally:
             await db.close()
 

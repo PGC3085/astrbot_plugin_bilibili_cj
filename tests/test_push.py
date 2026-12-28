@@ -180,7 +180,7 @@ def test_build_chain_empty_images_falls_back_to_cover(monkeypatch) -> None:
             captured.append(f"TEXT:{text}")
             return self
 
-    async def _fake_image_from_url(url: str) -> str:
+    async def _fake_image_from_url(url: str, session) -> str:
         return f"IMG:{url}"
 
     monkeypatch.setattr(push_mod, "_ASTRBOT_AVAILABLE", True)
@@ -221,7 +221,7 @@ def test_build_chain_cover_missing_no_image(monkeypatch) -> None:
             captured.append(f"TEXT:{text}")
             return self
 
-    async def _fake_image_from_url(url: str) -> str:
+    async def _fake_image_from_url(url: str, session) -> str:
         return f"IMG:{url}"
 
     monkeypatch.setattr(push_mod, "_ASTRBOT_AVAILABLE", True)

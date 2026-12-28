@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import json
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Any
 
 import aiosqlite
 
@@ -61,6 +63,8 @@ _SEED_TABLES: Final = frozenset(
 
 #: All tables carrying a sub_id column (used by delete_sub_state).
 _ALL_TABLES: Final = (
+    "outbox",
+    "visible_dynamics",
     "known_dynamics",
     "known_videos",
     "live_state",
@@ -71,6 +75,14 @@ _ALL_TABLES: Final = (
 )
 
 _DDL: Final = (
+    """CREATE TABLE IF NOT EXISTS outbox (
+        sub_id TEXT, item_id TEXT, payload TEXT NOT NULL,
+        sessions TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (sub_id, item_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS visible_dynamics (
+        sub_id TEXT, dynamic_id TEXT, PRIMARY KEY (sub_id, dynamic_id)
+    )""",
     """CREATE TABLE IF NOT EXISTS known_dynamics (
         sub_id TEXT,
         dynamic_id TEXT,
@@ -236,6 +248,97 @@ class Database:
             raise RuntimeError("Database is not initialized; call init() first")
         return self._conn
 
+    @asynccontextmanager
+    async def _transaction(self):
+        async with self._lock:
+            conn = self._require_conn()
+            try:
+                await conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+
+    async def known_ids(self, sub_id: str, kind: str) -> set[str]:
+        sql = (
+            "SELECT dynamic_id FROM known_dynamics WHERE sub_id=?"
+            if kind == "dynamic"
+            else "SELECT bvid FROM known_videos WHERE sub_id=?"
+        )
+        async with self._lock:
+            rows = await self._require_conn().execute_fetchall(sql, (sub_id,))
+            return {row[0] for row in rows}
+
+    async def stage_feed(
+        self, sub: Any, records: dict, seed: bool, visible: set[str] | None
+    ) -> None:
+        """Commit dedup keys, seed flag and pending deliveries together."""
+        if not records and not seed and visible is None:
+            return
+        now = util.now_iso()
+        async with self._transaction() as conn:
+            if visible is not None:
+                await conn.execute(
+                    "DELETE FROM visible_dynamics WHERE sub_id=?", (sub.id,)
+                )
+                await conn.executemany(
+                    "INSERT INTO visible_dynamics VALUES (?,?)",
+                    [(sub.id, key) for key in visible],
+                )
+            if sub.type == "dynamic":
+                await conn.executemany(
+                    "INSERT OR IGNORE INTO known_dynamics(sub_id,dynamic_id,type,seen_at) VALUES (?,?,?,?)",
+                    [(sub.id, key, value[0], now) for key, value in records.items()],
+                )
+                table = "dynamic_state_v2"
+            else:
+                await conn.executemany(
+                    "INSERT OR IGNORE INTO known_videos(sub_id,bvid,uid,list_id,seen_at) VALUES (?,?,?,?,?)",
+                    [(sub.id, key, sub.uid, sub.list_id, now) for key in records],
+                )
+                table = "collection_state_v2"
+            if seed:
+                await conn.execute(
+                    f"INSERT OR REPLACE INTO {table}(sub_id,seeded) VALUES (?,1)",
+                    (sub.id,),
+                )
+            elif records:
+                targets = json.dumps(sub.push_session_ids)
+                await conn.executemany(
+                    "INSERT OR IGNORE INTO outbox(sub_id,item_id,payload,sessions) VALUES (?,?,?,?)",
+                    [
+                        (sub.id, key, json.dumps(value[1], ensure_ascii=False), targets)
+                        for key, value in records.items()
+                    ],
+                )
+
+    async def pending(self, sub_id: str) -> list:
+        async with self._lock:
+            rows = await self._require_conn().execute_fetchall(
+                "SELECT item_id,payload,sessions,tries FROM outbox WHERE sub_id=? ORDER BY rowid",
+                (sub_id,),
+            )
+        return [
+            (key, json.loads(payload), json.loads(targets), tries)
+            for key, payload, targets, tries in rows
+        ]
+
+    async def finish_delivery(
+        self, sub_id: str, key: str, targets: list[str], tries: int
+    ) -> None:
+        async with self._lock:
+            conn = self._require_conn()
+            if targets:
+                await conn.execute(
+                    "UPDATE outbox SET sessions=?,tries=? WHERE sub_id=? AND item_id=?",
+                    (json.dumps(targets), tries, sub_id, key),
+                )
+            else:
+                await conn.execute(
+                    "DELETE FROM outbox WHERE sub_id=? AND item_id=?", (sub_id, key)
+                )
+
     async def insert_dynamic_if_new(
         self, sub_id: str, dynamic_id: str, type_: int
     ) -> bool:
@@ -398,8 +501,7 @@ class Database:
         Args:
             sub_id: Subscription id to purge.
         """
-        async with self._lock:
-            conn = self._require_conn()
+        async with self._transaction() as conn:
             for table in _ALL_TABLES:
                 await conn.execute(f"DELETE FROM {table} WHERE sub_id = ?", (sub_id,))
 
@@ -408,9 +510,7 @@ class Database:
 
         ``known_videos`` is intentionally untouched: its row count per
         subscription is bounded by the collection size. ``known_dynamics`` keeps
-        the newest ``_PRUNE_KEEP_PER_SUB`` rows per sub_id; pruned rows are
-        necessarily outside the poller's 10-page scan window, so they can never
-        be re-scanned and re-pushed.
+        the newest rows plus the latest full scan and pending deliveries.
         """
         if _PRUNE_KEEP_PER_SUB <= 10 * _DYNAMICS_PAGE_MAX:
             util.get_logger(__name__).warning(
@@ -433,6 +533,8 @@ class Database:
                            FROM known_dynamics
                        )
                        WHERE rn > ?
+                       EXCEPT SELECT sub_id,dynamic_id FROM visible_dynamics
+                       EXCEPT SELECT sub_id,item_id FROM outbox
                    )""",
                 (_PRUNE_KEEP_PER_SUB,),
             )

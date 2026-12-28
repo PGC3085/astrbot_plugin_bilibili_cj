@@ -62,7 +62,7 @@ main.py                     Star 入口 + /bili 指令(仅运行时接线)
 | `config_reloader.py` | 热重载唯一入口 `request_rebuild` | 防抖循环的锁/waiter 结算;`_closing` 后不重建;快照比对基准 |
 | `scheduler.py` | 任务编排、令牌桶、退避、自动禁用、快速复查 | `_bucket_rate` 覆盖聚合需求;`_interval_for` 非有限防护;`_run_sub` 内层快速复查循环 |
 | `poller/live.py` | 直播状态机 | seed 静默;2 连确认 + 15s 快速复查;pending_push 重投/过期;重启抑制 |
-| `poller/dynamic.py` | 动态轮询 | seed v2 表防升级洪水;mark-after-send 重试;直播分享默认不推 |
+| `poller/dynamic.py` | 动态轮询 | seed v2 表防升级洪水;持久化队列重试;直播分享默认不推 |
 | `poller/dynamic_parser.py` | 动态→消息纯函数 | 双代 API(整数 type 与 `DYNAMIC_TYPE_*`);`MAJOR_TYPE_OPUS` 裁决;转发 `orig` 解析 |
 | `poller/collection.py` | 合集扫描 | 全量翻页 + `_MAX_PAGES=50` 上限;bvid 去重;标题 None 兜底 |
 | `push.py` | 消息模板与投递 | 事件时间 UTC+8;500 字截断**链接必保留**;图片失败降级纯文本 |
@@ -83,8 +83,8 @@ main.py                     Star 入口 + /bili 指令(仅运行时接线)
      → normalize(raw) → Subscription[] → Scheduler(...) → reloader.seed_active_config
 热重载:WebUI 保存(锁内 normalize+落盘,锁外 request_rebuild) 或
       watcher 每 5s 比对 (size, mtime_ns) → request_rebuild
-     → 防抖合并 → 重读磁盘 → 与快照比对(no-op/rebuilt) → 身份变更 delete_sub_state
-     → scheduler.rebuild → 持久化 → 换快照
+     → 防抖合并 → 重读磁盘 → 与快照比对(no-op/rebuilt) → scheduler.rebuild 取消并等待旧任务
+     → 身份变更 delete_sub_state → 重启轮询 → 持久化 → 换快照
 ```
 
 **双锁约定**(todo 11,最容易看错的地方):WebUI 的配置写锁与 reloader 的重建锁是
@@ -96,7 +96,7 @@ main.py                     Star 入口 + /bili 指令(仅运行时接线)
 ```
 每个订阅一个 asyncio.Task(_run_sub):
   睡眠 max(订阅间隔, global_min) + rand(0, jitter)
-  → 取令牌桶一枚(per-poll 限速,轮内分页不限速)
+  → 取令牌桶一枚(per-poll 限速,SDK 请求另限速 2 次/秒，容量 3)
   → poller.poll() 一轮
   → 出错:退避 2^n(上限 300s),连续 10 次自动禁用并推送告警
   → 直播订阅处于"下播确认中"(已观测离线未通知):15s 快速复查,不等到下个整间隔
@@ -113,12 +113,11 @@ main.py                     Star 入口 + /bili 指令(仅运行时接线)
 poller 组装 payload(type 专属字段,事件时间已格式化为 UTC+8)
   → push.build_chain(event_type, payload):
       模板渲染(500 字截断后链接行回补) → MessageChain 文字在前,
-      images/cover 图片追加在链尾(飞书图文顺序兼容) → 图片失败降级纯文本
+      飞书文字先发，再下载首张可用图片；其他平台按顺序追加图片 → 图片失败降级纯文本
   → push.send(subscription, chain, context, status):
       逐会话 validate_session → context.send_message → 逐会话记日志
       → 任一成功:last_push_at=now、清 last_error;全失败:记 last_error
-  → mark-after-send:轮询器侧任一 session 成功即视为已见;全失败按轮重试
-      (live: pending_push 重投 ≤3 次 / dynamic+collection: retry_counts ≤3 轮)
+  → live_state.pending_push 或 outbox 持久化失败会话，含首次最多 3 轮
 ```
 
 ---
@@ -128,7 +127,7 @@ poller 组装 payload(type 专属字段,事件时间已格式化为 UTC+8)
 | # | 不变量 | 所在位置 |
 | --- | --- | --- |
 | 1 | **首轮静默 seed 防洪水**:动态/合集首轮只记去重不推送;seed 标志用 v2 表(`dynamic_state_v2`/`collection_state_v2`),升级后强制静默重 seed | `poller/{dynamic,collection}.py` |
-| 2 | **mark-after-send**:先持久化去重标记再推送;全失败保留重试计数(≤3 轮) | 三个 poller 的 `_handle_item` |
+| 2 | 动态与合集在同一事务写入去重键及待发内容，发送后仅保留失败会话 | db.py、poller/delivery.py |
 | 3 | **错误信号**:轮询失败必须写 `status[sub_id].last_error` 并递增 `error_count`,否则调度器无法退避/禁用 | `_record_error`(三个 poller 同款) |
 | 4 | **时间语义**:推送内事件时间一律 UTC+8;`last_poll` 记录观测完成时刻 | `push._EVENT_TZ`、`scheduler._poll_one` |
 | 5 | **链接永不被截断**:正文截断后 `链接：{url}` 回补到末尾 | `push.text_for` |
@@ -155,7 +154,7 @@ poller 组装 payload(type 专属字段,事件时间已格式化为 UTC+8)
 - [ ] `TokenBucket.acquire` 取消安全(锁内无 await 长眠)
 - [ ] `Database` 全部读写走同一把 `asyncio.Lock`,aiosqlite 连接不跨 event loop 复用
 - [ ] `Scheduler.rebuild` 取消旧任务→重建桶与 poller→再启动;`status`/`retry_counts`
-      跨重建保留,身份变更由 reloader 先行清库
+      跨重建保留,身份变更在旧任务退出后由 reloader 清理
 - [ ] 所有后台任务(watcher/维护/登录监控/轮询)在 terminate 中可取消,重复调用幂等
 
 ### 6.3 数值与边界
@@ -178,7 +177,7 @@ poller 组装 payload(type 专属字段,事件时间已格式化为 UTC+8)
 ```bash
 # 全部离线(无需 AstrBot、无需 bilibili_api;仅需 pytest + aiosqlite)
 cd astrbot_plugin_bilibili_cj
-python -m pytest -q          # 期望:268 passed, 1 skipped
+python -m pytest -q          # 期望:离线环境跳过 AstrBot 运行时集成测试
 
 python -m ruff check .       # 期望:All checks passed!
 python -m ruff format --check .
@@ -217,3 +216,4 @@ node --check webui/app.js    # 期望:无输出
 | v1.2.3 | 下播「时长」改为可读格式(`format_duration`:`3小时2分26秒`),不再输出原始秒数 |
 | v1.2.4 | Lark 推送专项:图片改为字节下载(带 B 站防盗链 Referer)→ 飞书封面不再静默丢失 |
 | v1.2.5 | Lark 推送专项:文字与图片拆两条消息发送(仅首图),规避飞书混合 post 吞文字 |
+| v1.3.0 | 直播状态修复、持久化会话重试、动态增量扫描、批量去重、SDK 限速与并发推送 |

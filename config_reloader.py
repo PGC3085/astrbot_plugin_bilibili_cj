@@ -243,15 +243,20 @@ class ConfigReloader:
                 # 重建被跳过时仍应用 clear_disabled（廉价清标志、无任务搅动）。
                 self._scheduler.clear_disabled()
             return "no-op"
-        if self._active_config is not None:
-            await self._cleanup_removed_or_changed(subs)
+
+        async def cleanup():
+            if self._active_config is not None:
+                await self._cleanup_removed_or_changed(subs)
+
         # scheduler.rebuild 以 self._credential_cfg 重建 repository——先喂最新
         # 凭据（settings 变更也触发重建，Cookie 更新才能生效）。
         credential = raw.get("credential")
         self._scheduler._credential_cfg = (
             dict(credential) if isinstance(credential, dict) else {}
         )
-        await self._scheduler.rebuild(subs, raw.get("poll"), clear_disabled=clear)
+        await self._scheduler.rebuild(
+            subs, raw.get("poll"), clear_disabled=clear, before_restart=cleanup
+        )
         # 先持久化（新分配的订阅 id 落盘）再换 _active_config，下一次比对才稳定。
         await self._persist_config(raw, subs)
         self._active_config = snapshot

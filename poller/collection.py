@@ -1,23 +1,4 @@
-"""合集轮询器：静默 seed + 逐页全量扫描推送未知 bvid（计划 todo 8）。
-
-职责：
-
-- 首轮静默 seed：从 ``pn=1`` 全量翻页（``ps=20``；合集有限，翻到
-  ``len(page) < ps`` 或空页即止，另设 :data:`_MAX_PAGES` 页数上限防失控），
-  把每个 bvid 写入 ``known_videos``（静默标记，不推送），并把 seed 标志持久化到
-  ``collection_state.seeded``——重启恢复，避免空合集每轮重 seed 吞掉
-  新视频、或重启吞掉停机期新视频。
-- seed 后每轮同样从 ``pn=1`` 全量扫描，逐页处理**所有**未知 bvid（不因
-  "遇到首个已见视频" 提前停止——升序/自定义排序下会漏掉新增），按
-  ``(sub_id, bvid)`` 经 ``insert_video_if_new`` 去重。
-- mark-after-send：任一 session 推送成功即视为已见；全部失败则不确认，
-  由 ``retry_counts[sub_id][bvid]``（main.py 持有、跨重建保留）计数重试，
-  达 :data:`_MAX_RETRY_ROUNDS` 轮上限后仍标记并告警。PK 幂等吸收重复。
-- 仓库异常（:class:`BiliError`）与未知异常一律吞掉记日志，不向上抛出；
-  ``asyncio.CancelledError`` 透传以保证轮询任务可被干净取消。
-
-``build_chain`` / ``send`` 由 main.py 注入 push 模块实现（离线测试可替换）。
-"""
+"""轮询订阅，首轮静默初始化，后续按条目去重并持久化待投递消息。"""
 
 from __future__ import annotations
 
@@ -25,6 +6,8 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
+
+from .delivery import deliver
 
 try:
     from .. import util
@@ -44,8 +27,6 @@ _PAGE_SIZE: int = 20
 #: 单轮扫描的页数上限（防失控：ps=20 × 50 页 = 1000 条，远超实际合集规模；
 #: 触上限记告警停止翻页，避免超大/异常合集每轮全量翻页造成请求风暴触发风控）。
 _MAX_PAGES: int = 50
-#: 推送全失败后的最大重试轮数，达上限后仍标记为已见并告警。
-_MAX_RETRY_ROUNDS: int = 3
 #: seed 标志所在持久化表（v2 代标记：解析缺陷修复后强制重 seed，避免洪水推送）。
 _SEED_TABLE: str = "collection_state_v2"
 
@@ -63,7 +44,7 @@ class CollectionPoller:
             的 fake）。
         status: main.py 持有的 runtime status dict（按 sub_id，可变对象）。
         retry_counts: main.py 持有的重试计数 dict（``{sub_id: {bvid: n}}``），
-            跨 poller 重建保留；``initialize()`` 清空即重启后重新计数。
+            仅供运行时查看，重试状态以数据库为准。
         logger: 显式 logger；缺省用插件统一 logger。
         acquire: 每轮轮询开始前调用的异步取牌函数（调度器注入令牌桶，
             per-poll 限速）；缺省为无操作，行为不变。
@@ -105,13 +86,19 @@ class CollectionPoller:
     async def poll(self) -> None:
         """执行一轮合集扫描；仓库/未知异常记录错误状态后吞掉，不向上抛出。
 
-        轮询开始前取一枚令牌（per-poll 限速：每轮只取一枚，轮内分页请求不限速）。
+        轮询开始前取一枚令牌（per-poll 限速：每轮只取一枚，SDK 调用另有限速）。
         失败会写 ``status.last_error`` 并递增 ``error_count``（调度器据此退避
         与自动禁用）。``asyncio.CancelledError`` 透传（任务取消属正常 shutdown）。
         """
         try:
             await self._acquire()
-            await self._poll_once()
+            try:
+                await self._poll_once()
+            except BiliError:
+                # 已持久化的消息不依赖本轮接口成功。
+                await deliver(self)
+                raise
+            await deliver(self)
         except asyncio.CancelledError:
             raise
         except BiliError as exc:
@@ -152,12 +139,18 @@ class CollectionPoller:
             )
             return
         pages = await self._fetch_all_pages(sub)
-        if not await self.db.get_seeded(_SEED_TABLE, sub.id):
-            await self._seed(sub, pages)
-            return
+        seed = not await self.db.get_seeded(_SEED_TABLE, sub.id)
+        known = await self.db.known_ids(sub.id, sub.type)
+        records = {}
         for list_name, items in pages:
             for item in items:
-                await self._handle_item(sub, list_name, item)
+                key = str(item.get("bvid") or "")
+                if key and key not in known and key not in records:
+                    records[key] = (
+                        None,
+                        None if seed else self._payload(sub, list_name, item),
+                    )
+        await self.db.stage_feed(sub, records, seed, None)
 
     async def _fetch_all_pages(
         self, sub: Subscription
@@ -200,54 +193,6 @@ class CollectionPoller:
         meta = resp.get("meta")
         name = meta.get("name") if isinstance(meta, dict) else None
         return str(name) if name else sub.name
-
-    async def _seed(
-        self, sub: Subscription, pages: list[tuple[str, list[dict[str, Any]]]]
-    ) -> None:
-        """首轮静默 seed：全量写入 known_videos（不推送），持久化 seed 标志。"""
-        for _list_name, items in pages:
-            for item in items:
-                bvid = item.get("bvid")
-                if bvid:
-                    await self.db.insert_video_if_new(
-                        sub.id, bvid, sub.uid, sub.list_id
-                    )
-        await self.db.set_seeded(_SEED_TABLE, sub.id, True)
-
-    async def _handle_item(
-        self, sub: Subscription, list_name: str, item: dict[str, Any]
-    ) -> None:
-        """处理单条 archive：去重 → 推送 → 按结果维护 mark/重试计数。
-
-        mark-after-send：``insert_video_if_new`` 即持久化 mark；推送全失败时
-        保留重试计数继续重试（达上限后告警并停止，行保留即"仍标记"）；
-        任一 session 成功则清除重试计数。
-        """
-        bvid = item.get("bvid")
-        if not bvid:
-            return
-        retries = self.retry_counts.get(sub.id, {}).get(bvid, 0)
-        newly = await self.db.insert_video_if_new(sub.id, bvid, sub.uid, sub.list_id)
-        if not newly and retries == 0:
-            return  # 已见且无进行中的重试
-        chain = await self.build_chain(
-            "collection", self._payload(sub, list_name, item)
-        )
-        results = await self.send(sub, chain, self.context, self.status)
-        if any(results.values()):
-            if retries:
-                self.retry_counts[sub.id].pop(bvid, None)
-            return
-        retries += 1
-        self.retry_counts.setdefault(sub.id, {})[bvid] = retries
-        if retries >= _MAX_RETRY_ROUNDS:
-            self.retry_counts[sub.id].pop(bvid, None)
-            self._logger.warning(
-                "合集视频推送连续 %d 轮失败，已标记为已见不再重试: sub=%s bvid=%s",
-                _MAX_RETRY_ROUNDS,
-                sub.name,
-                bvid,
-            )
 
     def _payload(
         self, sub: Subscription, list_name: str, item: dict[str, Any]

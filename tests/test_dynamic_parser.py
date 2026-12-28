@@ -192,7 +192,7 @@ def test_build_chain_appends_all_images_when_astrbot_available(
 
     import push
 
-    async def _fake_image_from_url(url: str) -> _FakeImage:
+    async def _fake_image_from_url(url: str, session) -> _FakeImage:
         return _FakeImage(url)
 
     monkeypatch.setattr(push, "_ASTRBOT_AVAILABLE", True)
@@ -242,7 +242,7 @@ def test_build_chain_cover_fallback_and_bad_image_skipped(
 
     import push
 
-    async def _fake_image_from_url(url: str) -> _FakeImage:
+    async def _fake_image_from_url(url: str, session) -> _FakeImage:
         if url.endswith("bad.jpg"):
             raise ValueError("bad image")
         return _FakeImage(url)

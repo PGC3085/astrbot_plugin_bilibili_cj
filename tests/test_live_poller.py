@@ -425,7 +425,12 @@ def test_pending_live_redelivered_then_cleared(tmp_path) -> None:
             assert await poller.poll() is False  # 开播失败
             state = await db.get_live_state("live-1")
             pending = json.loads(state.pending_push)
-            assert pending == {"kind": "live", "tries": 1, "timestamp": _T0}
+            assert pending == {
+                "kind": "live",
+                "tries": 1,
+                "timestamp": _T0,
+                "sessions": [_SESSION],
+            }
             context.ok = True
             assert await poller.poll() is True  # 重投成功
             assert len(context.sent) == 2  # 首次失败 + 重投成功（仅此一条）

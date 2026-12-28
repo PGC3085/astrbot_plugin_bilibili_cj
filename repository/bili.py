@@ -143,6 +143,7 @@ class SdkRepository(BiliRepository):
             ``ac_time_value`` 六个字段；其余键被忽略。
     """
 
+    acquire_request: Callable[[], Awaitable[None]] | None = None
     _TIMEOUT_SECONDS: float = 30.0
     """单次 SDK 请求超时（秒），可被子类覆写。"""
 
@@ -282,6 +283,8 @@ class SdkRepository(BiliRepository):
         为网络超时；因此 CancelledError 必须优先透传。
         """
         try:
+            if self.acquire_request:
+                await self.acquire_request()
             return await asyncio.wait_for(sdk_call(), timeout=self._TIMEOUT_SECONDS)
         except asyncio.CancelledError:
             raise

@@ -102,6 +102,7 @@ class InstantDb:
         self._live: dict[str, Any] = {}
         self.seeded: set[str] = set()
         self.seen: set[tuple[str, str]] = set()
+        self.queue = {}
 
     async def get_live_state(self, sub_id: str) -> Any | None:
         return self._live.get(sub_id)
@@ -154,6 +155,22 @@ class InstantDb:
     ) -> bool:
         del type_
         return await self.insert_video_if_new(sub_id, dynamic_id, 0, 0)
+
+    async def known_ids(self, sub_id, kind):
+        return {key for sid, key in self.seen if sid == sub_id}
+
+    async def stage_feed(self, sub, records, seed, visible):
+        self.seeded.add(sub.id)
+        self.seen.update((sub.id, key) for key in records)
+        if not seed:
+            for key, (_, payload) in records.items():
+                self.queue[sub.id, key] = (payload, sub.push_session_ids, 0)
+
+    async def pending(self, sub_id):
+        return [(key, *v) for (sid, key), v in self.queue.items() if sid == sub_id]
+
+    async def finish_delivery(self, sub_id, key, targets, tries):
+        self.queue.pop((sub_id, key))
 
     async def prune_old(self) -> None:
         return None
